@@ -1094,6 +1094,75 @@
                 let isSeeking = false;
                 let bgAudio = null;
                 let isMusicPlaying = false;
+                const hasNativePlayer = !!(window.AndroidPlayback && typeof window.AndroidPlayback.syncPlaylist === 'function');
+                let nativePositionSec = 0;
+                let nativeDurationSec = 0;
+                let timerEndTimeMs = 0;
+                let pendingNativeAutoPlay = false;
+
+                function syncNativePlaylist(autoPlay = false) {
+                    if (!hasNativePlayer) return;
+                    pendingNativeAutoPlay = !!autoPlay;
+                    const meta = playlist.map(t => ({ id: t.id, name: t.name }));
+                    window.AndroidPlayback.syncPlaylist(JSON.stringify(meta), Math.max(0, currentTrackIndex), !!autoPlay);
+                }
+
+                window.__onNativeMissingTrackIds = async function(missingIds) {
+                    if (!hasNativePlayer || !Array.isArray(missingIds) || missingIds.length === 0) return;
+                    for (const id of missingIds) {
+                        const blob = await dbGet('media', `audio_${id}`);
+                        if (!blob) continue;
+                        const base64 = await new Promise((resolve) => {
+                            const r = new FileReader();
+                            r.onload = () => {
+                                const res = typeof r.result === 'string' ? r.result : '';
+                                const comma = res.indexOf(',');
+                                resolve(comma >= 0 ? res.slice(comma + 1) : res);
+                            };
+                            r.onerror = () => resolve('');
+                            r.readAsDataURL(blob);
+                        });
+                        if (base64) {
+                            window.AndroidPlayback.saveTrackBase64(id, base64);
+                        }
+                    }
+                    const meta = playlist.map(t => ({ id: t.id, name: t.name }));
+                    window.AndroidPlayback.syncPlaylist(JSON.stringify(meta), Math.max(0, currentTrackIndex), pendingNativeAutoPlay);
+                };
+
+                window.__onNativePlaybackState = function(state) {
+                    if (!state || typeof state !== 'object') return;
+                    isMusicPlaying = !!state.isPlaying;
+                    nativePositionSec = Math.max(0, (state.positionMs || 0) / 1000);
+                    nativeDurationSec = Math.max(0, (state.durationMs || 0) / 1000);
+
+                    if (typeof state.currentIndex === 'number'
+                            && state.currentIndex >= 0
+                            && state.currentIndex < playlist.length
+                            && state.currentIndex !== currentTrackIndex) {
+                        currentTrackIndex = state.currentIndex;
+                        const tr = playlist[currentTrackIndex];
+                        updateTrackMarquee(`♪ ${tr.name}`);
+                        $('clearMusicBtn').classList.remove('hidden');
+                        if (tr.lyrics) {
+                            rawLyricsBackup = tr.lyrics;
+                            parsedLyrics = parseLyrics(tr.lyrics, nativeDurationSec || 200);
+                        } else {
+                            autoFetchLyrics(tr.name, nativeDurationSec || 200);
+                        }
+                        lastActiveLyricIdx = -2;
+                        renderPlaylistModal();
+                        scheduleSaveAppState();
+                    }
+
+                    syncLyricsDisplay(nativePositionSec);
+                    if (!isSeeking && nativeDurationSec > 0) {
+                        $('musicCurrentTimeText').textContent = formatTime(nativePositionSec);
+                        $('musicTotalTimeText').textContent = formatTime(nativeDurationSec);
+                        $('seekSlider').value = String(Math.round((nativePositionSec / nativeDurationSec) * 1000));
+                    }
+                    syncMusicUI();
+                };
                 let audioCtx = null;
                 let analyserNode = null;
                 let frequencyData = null;
@@ -1373,6 +1442,22 @@
                 }
 
                 function setMusicPlayback(play) {
+                    if (hasNativePlayer) {
+                        if (playlist.length === 0) {
+                            isMusicPlaying = false;
+                            syncMusicUI();
+                            return;
+                        }
+                        if (play) {
+                            window.AndroidPlayback.play();
+                            isMusicPlaying = true;
+                        } else {
+                            window.AndroidPlayback.pause();
+                            isMusicPlaying = false;
+                        }
+                        syncMusicUI();
+                        return;
+                    }
                     if (!bgAudio || playlist.length === 0) {
                         isMusicPlaying = false;
                         syncMusicUI();
@@ -1396,7 +1481,7 @@
                 }
 
                 function syncMusicUI() {
-                    const active = isMusicPlaying && bgAudio && !bgAudio.paused;
+                    const active = hasNativePlayer ? isMusicPlaying : (isMusicPlaying && bgAudio && !bgAudio.paused);
                     $('vinylDisc').classList.toggle('is-spinning', active);
                     $('vinylTonearm').classList.toggle('is-engaged', active);
                     $('vinylTonearmShadow').classList.toggle('is-engaged', active);
@@ -1442,9 +1527,38 @@
                 $('backToTimerBtn').addEventListener('click', () => switchAppMode('timer'));
 
                 // Custom Vinyl Picture-Disc Artwork
+                function syncNativeVinylArtwork(dataUrl) {
+                    if (!window.AndroidPlayback || typeof window.AndroidPlayback.setArtworkBase64 !== 'function') return;
+                    if (!dataUrl) {
+                        window.AndroidPlayback.setArtworkBase64('');
+                        return;
+                    }
+                    const tmpImg = new Image();
+                    tmpImg.onload = () => {
+                        try {
+                            const maxDim = 512;
+                            const scale = Math.min(1, maxDim / Math.max(tmpImg.width || 1, tmpImg.height || 1));
+                            const w = Math.max(1, Math.round((tmpImg.width || maxDim) * scale));
+                            const h = Math.max(1, Math.round((tmpImg.height || maxDim) * scale));
+                            const canvas = document.createElement('canvas');
+                            canvas.width = w;
+                            canvas.height = h;
+                            const ctx = canvas.getContext('2d');
+                            ctx.drawImage(tmpImg, 0, 0, w, h);
+                            const jpegUrl = canvas.toDataURL('image/jpeg', 0.88);
+                            const comma = jpegUrl.indexOf(',');
+                            if (comma >= 0) {
+                                window.AndroidPlayback.setArtworkBase64(jpegUrl.slice(comma + 1));
+                            }
+                        } catch (e) {}
+                    };
+                    tmpImg.src = dataUrl;
+                }
+
                 function applyVinylCustomArt(dataUrl, persist = true) {
                     const img = $('vinylCustomArtImg');
                     const label = $('vinylCenterLabel');
+                    syncNativeVinylArtwork(dataUrl);
                     if (!dataUrl) {
                         img.classList.add('hidden');
                         img.removeAttribute('src');
@@ -1587,50 +1701,78 @@
                     } catch (e) {}
                 }
 
+                function completeTimerSession() {
+                    clearInterval(timerInterval);
+                    timerEndTimeMs = 0;
+                    isRunning = false;
+                    remainingSeconds = 0;
+                    if (appMode === 'timer') {
+                        setMusicPlayback(false);
+                        if (hasNativePlayer) window.AndroidPlayback.seekTo(0);
+                        else if (bgAudio) bgAudio.currentTime = 0;
+                    }
+                    playChime();
+                    syncTimerRender();
+                    showToast('Hoàn thành phiên tập trung!');
+                }
+
                 function startTimer() {
                     if (remainingSeconds <= 0) remainingSeconds = totalSeconds;
                     isRunning = true;
+                    timerEndTimeMs = Date.now() + remainingSeconds * 1000;
+                    if (hasNativePlayer) {
+                        window.AndroidPlayback.startFocusTimer(remainingSeconds * 1000, appMode === 'timer');
+                    }
                     syncTimerRender();
                     setMusicPlayback(true);
                     clearInterval(timerInterval);
                     timerInterval = setInterval(() => {
-                        if (remainingSeconds > 0) {
-                            remainingSeconds -= 1;
+                        const nextRemaining = Math.max(0, Math.ceil((timerEndTimeMs - Date.now()) / 1000));
+                        if (nextRemaining !== remainingSeconds) {
+                            remainingSeconds = nextRemaining;
                             syncTimerRender();
                         }
                         if (remainingSeconds <= 0) {
-                            clearInterval(timerInterval);
-                            isRunning = false;
-                            if (appMode === 'timer') {
-                                setMusicPlayback(false);
-                                if (bgAudio) bgAudio.currentTime = 0;
-                            }
-                            playChime();
-                            syncTimerRender();
-                            showToast('Hoàn thành phiên tập trung!');
+                            completeTimerSession();
                         }
-                    }, 1000);
+                    }, 500);
                 }
 
                 function pauseTimer() {
+                    if (timerEndTimeMs > 0) {
+                        remainingSeconds = Math.max(0, Math.ceil((timerEndTimeMs - Date.now()) / 1000));
+                    }
+                    timerEndTimeMs = 0;
                     isRunning = false;
                     clearInterval(timerInterval);
+                    if (hasNativePlayer) window.AndroidPlayback.pauseFocusTimer();
                     if (appMode === 'timer') setMusicPlayback(false);
                     syncTimerRender();
                 }
 
                 function resetTimer() {
+                    timerEndTimeMs = 0;
                     isRunning = false;
                     clearInterval(timerInterval);
+                    if (hasNativePlayer) window.AndroidPlayback.cancelFocusTimer();
                     remainingSeconds = totalSeconds;
                     if (appMode === 'timer') {
                         setMusicPlayback(false);
-                        if (bgAudio) bgAudio.currentTime = 0;
+                        if (hasNativePlayer) window.AndroidPlayback.seekTo(0);
+                        else if (bgAudio) bgAudio.currentTime = 0;
                         lastActiveLyricIdx = -2;
                         syncLyricsDisplay(0);
                     }
                     syncTimerRender();
                 }
+
+                document.addEventListener('visibilitychange', () => {
+                    if (!document.hidden && isRunning && timerEndTimeMs > 0) {
+                        remainingSeconds = Math.max(0, Math.ceil((timerEndTimeMs - Date.now()) / 1000));
+                        if (remainingSeconds <= 0) completeTimerSession();
+                        else syncTimerRender();
+                    }
+                });
 
                 $('startPauseBtn').addEventListener('click', () => (isRunning ? pauseTimer() : startTimer()));
                 $('resetBtn').addEventListener('click', resetTimer);
@@ -1886,10 +2028,15 @@
 
                 function loadTrack(idx, autoPlay = true) {
                     if (idx < 0 || idx >= playlist.length) return;
-                    ensureAudioInstance();
+                    if (!hasNativePlayer) ensureAudioInstance();
                     currentTrackIndex = idx;
                     const tr = playlist[idx];
-                    bgAudio.src = tr.url;
+                    if (!hasNativePlayer) {
+                        bgAudio.src = tr.url;
+                    } else {
+                        nativePositionSec = 0;
+                        nativeDurationSec = 0;
+                    }
                     updateTrackMarquee(`♪ ${tr.name}`);
                     $('clearMusicBtn').classList.remove('hidden');
                     $('seekSlider').value = '0';
@@ -1900,9 +2047,15 @@
                         parsedLyrics = parseLyrics(tr.lyrics, 200);
                         lastActiveLyricIdx = -2;
                         syncLyricsDisplay(0);
+                    } else {
+                        autoFetchLyrics(tr.name, 200);
                     }
                     renderPlaylistModal();
-                    setMusicPlayback(autoPlay);
+                    if (hasNativePlayer) {
+                        syncNativePlaylist(autoPlay);
+                    } else {
+                        setMusicPlayback(autoPlay);
+                    }
                     scheduleSaveAppState();
                 }
 
@@ -1914,7 +2067,7 @@
 
                     if (playlist.length === 0) {
                         currentTrackIndex = -1;
-                        if (bgAudio) { bgAudio.pause(); bgAudio.removeAttribute('src'); }
+                        if (hasNativePlayer) { syncNativePlaylist(false); } else if (bgAudio) { bgAudio.pause(); bgAudio.removeAttribute('src'); }
                         isMusicPlaying = false;
                         parsedLyrics = [];
                         rawLyricsBackup = '';
@@ -1946,6 +2099,10 @@
 
                 function playNextTrack(fromEnded = false) {
                     if (playlist.length === 0) return openAddMusicModal();
+                    if (hasNativePlayer && !fromEnded) {
+                        window.AndroidPlayback.next();
+                        return;
+                    }
                     if (isShuffle && playlist.length > 1) {
                         let next = currentTrackIndex;
                         while (next === currentTrackIndex) next = Math.floor(Math.random() * playlist.length);
@@ -1965,6 +2122,10 @@
 
                 function playPrevTrack() {
                     if (playlist.length === 0) return openAddMusicModal();
+                    if (hasNativePlayer) {
+                        window.AndroidPlayback.previous();
+                        return;
+                    }
                     if (bgAudio && bgAudio.currentTime > 3) {
                         bgAudio.currentTime = 0;
                         return;
@@ -2059,6 +2220,7 @@
                     if (currentTrackIndex === -1) {
                         loadTrack(firstIdx, appMode === 'music' || isRunning);
                     } else {
+                        if (hasNativePlayer) syncNativePlaylist(isMusicPlaying);
                         scheduleSaveAppState();
                     }
                     showToast(addedCount > 1 ? `Đã lưu ${addedCount} bài hát` : `Đã lưu: ${firstAddedName}`);
@@ -2072,12 +2234,14 @@
                 $('musicPrevBtn').addEventListener('click', playPrevTrack);
                 $('musicShuffleBtn').addEventListener('click', () => {
                     isShuffle = !isShuffle;
+                    if (hasNativePlayer) window.AndroidPlayback.setShuffle(isShuffle);
                     syncMusicUI();
                     scheduleSaveAppState();
                     showToast(isShuffle ? 'Trộn bài: Bật' : 'Trộn bài: Tắt');
                 });
                 $('musicRepeatBtn').addEventListener('click', () => {
                     repeatMode = repeatMode === 'off' ? 'all' : repeatMode === 'all' ? 'one' : 'off';
+                    if (hasNativePlayer) window.AndroidPlayback.setRepeatMode(repeatMode);
                     syncMusicUI();
                     scheduleSaveAppState();
                     showToast(repeatMode === 'off' ? 'Lặp lại: Tắt' : repeatMode === 'all' ? 'Lặp lại: Toàn bộ' : 'Lặp lại: 1 bài');
@@ -2085,16 +2249,23 @@
 
                 $('seekSlider').addEventListener('input', () => {
                     isSeeking = true;
-                    if (bgAudio && bgAudio.duration && isFinite(bgAudio.duration)) {
-                        const previewSec = (parseInt($('seekSlider').value, 10) / 1000) * bgAudio.duration;
+                    const dur = hasNativePlayer ? nativeDurationSec : (bgAudio && isFinite(bgAudio.duration) ? bgAudio.duration : 0);
+                    if (dur > 0) {
+                        const previewSec = (parseInt($('seekSlider').value, 10) / 1000) * dur;
                         $('musicCurrentTimeText').textContent = formatTime(previewSec);
                     }
                 });
                 $('seekSlider').addEventListener('change', () => {
-                    if (bgAudio && bgAudio.duration && isFinite(bgAudio.duration)) {
-                        bgAudio.currentTime = (parseInt($('seekSlider').value, 10) / 1000) * bgAudio.duration;
+                    const dur = hasNativePlayer ? nativeDurationSec : (bgAudio && isFinite(bgAudio.duration) ? bgAudio.duration : 0);
+                    if (dur > 0) {
+                        const targetSec = (parseInt($('seekSlider').value, 10) / 1000) * dur;
+                        if (hasNativePlayer) {
+                            window.AndroidPlayback.seekTo(Math.round(targetSec * 1000));
+                        } else if (bgAudio) {
+                            bgAudio.currentTime = targetSec;
+                        }
                         lastActiveLyricIdx = -2;
-                        syncLyricsDisplay(bgAudio.currentTime);
+                        syncLyricsDisplay(targetSec);
                     }
                     isSeeking = false;
                 });
@@ -3544,7 +3715,7 @@
                         }
                     }
 
-                    const playing = isMusicPlaying && bgAudio && !bgAudio.paused;
+                    const playing = hasNativePlayer ? isMusicPlaying : (isMusicPlaying && bgAudio && !bgAudio.paused);
                     if (playing) {
                         let bass = 0.3, mid = 0.3, treble = 0.3;
                         if (analyserNode && frequencyData) {

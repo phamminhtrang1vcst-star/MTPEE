@@ -1,6 +1,8 @@
 name: Build MTPEE APK
 
 on:
+  push:
+    branches: [mtpee-apk-fixed]
   workflow_dispatch:
 
 permissions:
